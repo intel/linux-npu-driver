@@ -30,11 +30,13 @@ ze_result_t Fence::destroy() {
 
 ze_result_t Fence::synchronize(uint64_t timeout) {
     LOG(FENCE, "Fence synchronize - %p", this);
-    if (signaled)
-        return ZE_RESULT_SUCCESS;
-
-    if (trackedJobs.empty())
-        return ZE_RESULT_NOT_READY;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (signaled)
+            return ZE_RESULT_SUCCESS;
+        if (trackedJobs.empty())
+            return ZE_RESULT_NOT_READY;
+    }
 
     auto absTp = VPU::getAbsoluteTimePoint(timeout);
     return waitForJobs(absTp);
@@ -42,26 +44,41 @@ ze_result_t Fence::synchronize(uint64_t timeout) {
 
 ze_result_t Fence::reset() {
     LOG(FENCE, "Fence reset - %p", this);
+    std::lock_guard<std::mutex> lock(mutex);
     signaled = false;
     return ZE_RESULT_SUCCESS;
 }
 
 void Fence::setTrackedJobs(std::vector<std::shared_ptr<VPU::VPUJob>> jobs) {
+    std::lock_guard<std::mutex> lock(mutex);
     if (jobs.empty())
         signaled = true;
+    generation++;
     trackedJobs = std::move(jobs);
 }
 
 ze_result_t Fence::waitForJobs(std::chrono::steady_clock::time_point absTimePoint) {
-    if (trackedJobs.empty())
-        return ZE_RESULT_SUCCESS;
+    std::vector<std::shared_ptr<VPU::VPUJob>> jobsSnapshot;
+    uint64_t currentGen = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (trackedJobs.empty())
+            return ZE_RESULT_SUCCESS;
+        jobsSnapshot = trackedJobs;
+        currentGen = generation;
+    }
 
-    ze_result_t result = pCmdQueue->waitForJobs(absTimePoint, trackedJobs);
+    ze_result_t result = pCmdQueue->waitForJobs(absTimePoint, jobsSnapshot);
     if (result == ZE_RESULT_NOT_READY)
         return result;
 
-    trackedJobs.clear();
-    signaled = true;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (generation == currentGen) {
+            trackedJobs.clear();
+            signaled = true;
+        }
+    }
 
     return result;
 }

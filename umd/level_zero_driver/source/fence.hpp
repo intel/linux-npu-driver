@@ -14,6 +14,7 @@
 
 #include <chrono> // IWYU pragma: keep
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <ze_api.h>
 
@@ -44,7 +45,9 @@ struct Fence : _ze_fence_handle_t {
 
   protected:
     CommandQueue *pCmdQueue = nullptr;
+    std::mutex mutex;
     bool signaled = false;
+    uint64_t generation = 0;
     std::vector<std::shared_ptr<VPU::VPUJob>> trackedJobs;
 };
 
