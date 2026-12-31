@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <limits>
 #include <ze_api.h>
 #include <zet_api.h>
 
@@ -174,48 +176,87 @@ ze_result_t MetricGroup::calculateMetricValues(size_t rawDataSize,
                                                const uint8_t *pRawData,
                                                uint32_t *pMetricValueCount,
                                                zet_typed_value_t *pMetricValues) {
+    if (allocationSize == 0 || metrics.empty()) {
+        *pMetricValueCount = 0;
+        return ZE_RESULT_SUCCESS;
+    }
     size_t sampleCount = rawDataSize / allocationSize;
 
     uint32_t metricCount = safe_cast<uint32_t>(metrics.size());
 
-    size_t metricValueCount = sampleCount * metricCount;
+    if (sampleCount > std::numeric_limits<uint32_t>::max() / metricCount) {
+        LOG_E("Metric value count exceeds uint32_t range");
+        return ZE_RESULT_ERROR_INVALID_SIZE;
+    }
+    uint32_t metricValueCount = static_cast<uint32_t>(sampleCount * metricCount);
 
     if (*pMetricValueCount == 0) {
-        *pMetricValueCount = static_cast<uint32_t>(metricValueCount);
+        *pMetricValueCount = metricValueCount;
         return ZE_RESULT_SUCCESS;
     }
 
-    *pMetricValueCount = std::min(*pMetricValueCount, static_cast<uint32_t>(metricValueCount));
+    if (pMetricValues == nullptr) {
+        LOG_E("Invalid pMetricValues pointer");
+        return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+    }
 
+    *pMetricValueCount = std::min(*pMetricValueCount, metricValueCount);
+
+    const uint8_t *sampleBase = pRawData;
+    size_t offset = 0;
     for (uint32_t i = 0; i < *pMetricValueCount; i++) {
+        const uint32_t metricIdx = i % metricCount;
+        if (i > 0 && metricIdx == 0) {
+            sampleBase += allocationSize;
+            offset = 0;
+        }
         zet_metric_properties_t properties = {};
-        metrics[i % metricCount]->getProperties(&properties);
+        metrics[metricIdx]->getProperties(&properties);
 
         pMetricValues[i].type = properties.resultType;
 
-        auto rawData = const_cast<uint8_t *>(pRawData);
+        size_t fieldSize = 0;
+        switch (properties.resultType) {
+        case ZET_VALUE_TYPE_UINT32:
+        case ZET_VALUE_TYPE_FLOAT32:
+            fieldSize = sizeof(uint32_t);
+            break;
+        case ZET_VALUE_TYPE_UINT64:
+        case ZET_VALUE_TYPE_FLOAT64:
+            fieldSize = sizeof(uint64_t);
+            break;
+        case ZET_VALUE_TYPE_BOOL8:
+            fieldSize = sizeof(uint8_t);
+            break;
+        default:
+            break;
+        }
+        if (offset > allocationSize || fieldSize > allocationSize - offset) {
+            LOG_E("Metric value layout exceeds sample allocationSize");
+            return ZE_RESULT_ERROR_INVALID_SIZE;
+        }
 
         switch (properties.resultType) {
         case ZET_VALUE_TYPE_UINT32:
-            pMetricValues[i].value.ui32 = *reinterpret_cast<uint32_t *>(rawData);
+            std::memcpy(&pMetricValues[i].value.ui32, sampleBase + offset, sizeof(uint32_t));
             break;
         case ZET_VALUE_TYPE_UINT64:
-            pMetricValues[i].value.ui64 = *reinterpret_cast<uint64_t *>(rawData);
+            std::memcpy(&pMetricValues[i].value.ui64, sampleBase + offset, sizeof(uint64_t));
             break;
         case ZET_VALUE_TYPE_FLOAT32:
-            pMetricValues[i].value.fp32 = *reinterpret_cast<float *>(rawData);
+            std::memcpy(&pMetricValues[i].value.fp32, sampleBase + offset, sizeof(float));
             break;
         case ZET_VALUE_TYPE_FLOAT64:
-            pMetricValues[i].value.fp64 = *reinterpret_cast<double *>(rawData);
+            std::memcpy(&pMetricValues[i].value.fp64, sampleBase + offset, sizeof(double));
             break;
         case ZET_VALUE_TYPE_BOOL8:
-            pMetricValues[i].value.b8 = *reinterpret_cast<uint8_t *>(rawData);
+            std::memcpy(&pMetricValues[i].value.b8, sampleBase + offset, sizeof(uint8_t));
             break;
         default:
             break;
         }
 
-        pRawData += allocationSize / metrics.size();
+        offset += fieldSize;
     }
 
     return ZE_RESULT_SUCCESS;
@@ -225,6 +266,10 @@ ze_result_t MetricGroup::calculateMaxMetricValues(size_t rawDataSize,
                                                   const uint8_t *pRawData,
                                                   uint32_t *pMetricValueCount,
                                                   zet_typed_value_t *pMetricValues) {
+    if (allocationSize == 0 || metrics.empty()) {
+        *pMetricValueCount = 0;
+        return ZE_RESULT_SUCCESS;
+    }
     uint32_t metricCount = safe_cast<uint32_t>(metrics.size());
 
     if (*pMetricValueCount == 0) {
@@ -237,38 +282,56 @@ ze_result_t MetricGroup::calculateMaxMetricValues(size_t rawDataSize,
         return ZE_RESULT_ERROR_INVALID_SIZE;
     }
 
+    if (pMetricValues == nullptr) {
+        LOG_E("Invalid pMetricValues pointer");
+        return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+    }
+
     uint32_t count = 0;
-    calculateMetricValues(rawDataSize, pRawData, &count, nullptr);
+    ze_result_t res = calculateMetricValues(rawDataSize, pRawData, &count, nullptr);
+    if (res != ZE_RESULT_SUCCESS) {
+        return res;
+    }
 
     std::vector<zet_typed_value_t> metricValues(count);
-    calculateMetricValues(rawDataSize, pRawData, &count, metricValues.data());
+    res = calculateMetricValues(rawDataSize, pRawData, &count, metricValues.data());
+    if (res != ZE_RESULT_SUCCESS) {
+        return res;
+    }
 
-    for (uint8_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t idx = i % metricCount;
+        const bool isFirst = (i < metricCount);
         zet_metric_properties_t properties = {};
-        metrics[i % metricCount]->getProperties(&properties);
+        metrics[idx]->getProperties(&properties);
 
-        pMetricValues[i % metricCount].type = properties.resultType;
+        pMetricValues[idx].type = properties.resultType;
 
         switch (properties.resultType) {
         case ZET_VALUE_TYPE_UINT32:
-            pMetricValues[i % metricCount].value.ui32 =
-                std::max(pMetricValues[i % metricCount].value.ui32, metricValues[i].value.ui32);
+            pMetricValues[idx].value.ui32 =
+                isFirst ? metricValues[i].value.ui32
+                        : std::max(pMetricValues[idx].value.ui32, metricValues[i].value.ui32);
             break;
         case ZET_VALUE_TYPE_UINT64:
-            pMetricValues[i % metricCount].value.ui64 =
-                std::max(pMetricValues[i % metricCount].value.ui64, metricValues[i].value.ui64);
+            pMetricValues[idx].value.ui64 =
+                isFirst ? metricValues[i].value.ui64
+                        : std::max(pMetricValues[idx].value.ui64, metricValues[i].value.ui64);
             break;
         case ZET_VALUE_TYPE_FLOAT32:
-            pMetricValues[i % metricCount].value.fp32 =
-                std::max(pMetricValues[i % metricCount].value.fp32, metricValues[i].value.fp32);
+            pMetricValues[idx].value.fp32 =
+                isFirst ? metricValues[i].value.fp32
+                        : std::max(pMetricValues[idx].value.fp32, metricValues[i].value.fp32);
             break;
         case ZET_VALUE_TYPE_FLOAT64:
-            pMetricValues[i % metricCount].value.fp64 =
-                std::max(pMetricValues[i % metricCount].value.fp64, metricValues[i].value.fp64);
+            pMetricValues[idx].value.fp64 =
+                isFirst ? metricValues[i].value.fp64
+                        : std::max(pMetricValues[idx].value.fp64, metricValues[i].value.fp64);
             break;
         case ZET_VALUE_TYPE_BOOL8:
-            pMetricValues[i % metricCount].value.b8 =
-                std::max(pMetricValues[i % metricCount].value.b8, metricValues[i].value.b8);
+            pMetricValues[idx].value.b8 =
+                isFirst ? metricValues[i].value.b8
+                        : std::max(pMetricValues[idx].value.b8, metricValues[i].value.b8);
             break;
         default:
             break;

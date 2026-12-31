@@ -18,6 +18,8 @@
 #include "umd_common.hpp"
 #include "vpu_driver/unit_tests/test_macros/test.hpp"
 
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <string.h>
 #include <string>
@@ -774,6 +776,172 @@ TEST_F(MultiDeviceMetricTest, activatingMetricGroupsNotAssociatedWithDeviceRetur
     ASSERT_EQ(mockMetricContext->getActivatedMetricGroupsSize(), 0ul);
 
     ASSERT_EQ(context->destroy(), ZE_RESULT_SUCCESS);
+}
+
+namespace {
+std::shared_ptr<L0::Metric> makeTestMetric(const char *name, zet_value_type_t type) {
+    zet_metric_properties_t props = {};
+    props.stype = ZET_STRUCTURE_TYPE_METRIC_PROPERTIES;
+    std::strncpy(props.name, name, sizeof(props.name) - 1);
+    props.metricType = ZET_METRIC_TYPE_RAW;
+    props.resultType = type;
+    return std::make_shared<L0::Metric>(props);
+}
+} // namespace
+
+TEST(MetricGroupEdgeCasesTest, calculateMetricValuesEmptyGroupDoesNotDivideByZero) {
+    zet_metric_group_properties_t groupProps = {};
+    groupProps.stype = ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES;
+    std::vector<std::shared_ptr<L0::Metric>> metrics;
+    L0::MetricGroup group(groupProps, 0, metrics, 0, 1);
+
+    uint32_t count = 1;
+    zet_typed_value_t out = {};
+    uint8_t raw[8] = {};
+    EXPECT_EQ(group.calculateMetricValues(ZET_METRIC_GROUP_CALCULATION_TYPE_METRIC_VALUES,
+                                          sizeof(raw),
+                                          raw,
+                                          &count,
+                                          &out),
+              ZE_RESULT_SUCCESS);
+    EXPECT_EQ(count, 0u);
+
+    count = 1;
+    EXPECT_EQ(group.calculateMetricValues(ZET_METRIC_GROUP_CALCULATION_TYPE_MAX_METRIC_VALUES,
+                                          sizeof(raw),
+                                          raw,
+                                          &count,
+                                          &out),
+              ZE_RESULT_SUCCESS);
+    EXPECT_EQ(count, 0u);
+}
+
+TEST(MetricGroupEdgeCasesTest, calculateMetricValuesNullOutputWithNonZeroCountReturnsError) {
+    zet_metric_group_properties_t groupProps = {};
+    groupProps.stype = ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES;
+    std::vector<std::shared_ptr<L0::Metric>> metrics = {
+        makeTestMetric("m0", ZET_VALUE_TYPE_UINT32)};
+    L0::MetricGroup group(groupProps, sizeof(uint32_t), metrics, 0, 1);
+
+    uint8_t raw[4] = {1, 2, 3, 4};
+    uint32_t count = 1;
+    EXPECT_EQ(group.calculateMetricValues(ZET_METRIC_GROUP_CALCULATION_TYPE_METRIC_VALUES,
+                                          sizeof(raw),
+                                          raw,
+                                          &count,
+                                          nullptr),
+              ZE_RESULT_ERROR_INVALID_NULL_POINTER);
+
+    count = 1;
+    EXPECT_EQ(group.calculateMetricValues(ZET_METRIC_GROUP_CALCULATION_TYPE_MAX_METRIC_VALUES,
+                                          sizeof(raw),
+                                          raw,
+                                          &count,
+                                          nullptr),
+              ZE_RESULT_ERROR_INVALID_NULL_POINTER);
+}
+
+TEST(MetricGroupEdgeCasesTest, calculateMetricValuesMixedWidthTypesReadsExactOffsets) {
+    zet_metric_group_properties_t groupProps = {};
+    groupProps.stype = ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES;
+    std::vector<std::shared_ptr<L0::Metric>> metrics = {
+        makeTestMetric("u32", ZET_VALUE_TYPE_UINT32),
+        makeTestMetric("u64", ZET_VALUE_TYPE_UINT64),
+        makeTestMetric("b8", ZET_VALUE_TYPE_BOOL8)};
+    constexpr size_t sampleSize = sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint8_t);
+    L0::MetricGroup group(groupProps, sampleSize, metrics, 0, 1);
+
+    std::vector<uint8_t> raw(sampleSize * 2, 0);
+    const uint32_t s0u32 = 0x11223344u;
+    const uint64_t s0u64 = 0x0102030405060708ULL;
+    const uint8_t s0b8 = 1u;
+    const uint32_t s1u32 = 0xAABBCCDDu;
+    const uint64_t s1u64 = 0x1112131415161718ULL;
+    const uint8_t s1b8 = 0u;
+
+    std::memcpy(raw.data() + 0, &s0u32, sizeof(s0u32));
+    std::memcpy(raw.data() + 4, &s0u64, sizeof(s0u64));
+    std::memcpy(raw.data() + 12, &s0b8, sizeof(s0b8));
+    std::memcpy(raw.data() + 13, &s1u32, sizeof(s1u32));
+    std::memcpy(raw.data() + 17, &s1u64, sizeof(s1u64));
+    std::memcpy(raw.data() + 25, &s1b8, sizeof(s1b8));
+
+    uint32_t count = 6;
+    std::vector<zet_typed_value_t> out(count);
+    ASSERT_EQ(group.calculateMetricValues(ZET_METRIC_GROUP_CALCULATION_TYPE_METRIC_VALUES,
+                                          raw.size(),
+                                          raw.data(),
+                                          &count,
+                                          out.data()),
+              ZE_RESULT_SUCCESS);
+    ASSERT_EQ(count, 6u);
+    EXPECT_EQ(out[0].type, ZET_VALUE_TYPE_UINT32);
+    EXPECT_EQ(out[0].value.ui32, s0u32);
+    EXPECT_EQ(out[1].type, ZET_VALUE_TYPE_UINT64);
+    EXPECT_EQ(out[1].value.ui64, s0u64);
+    EXPECT_EQ(out[2].type, ZET_VALUE_TYPE_BOOL8);
+    EXPECT_EQ(out[2].value.b8, s0b8);
+    EXPECT_EQ(out[3].type, ZET_VALUE_TYPE_UINT32);
+    EXPECT_EQ(out[3].value.ui32, s1u32);
+    EXPECT_EQ(out[4].type, ZET_VALUE_TYPE_UINT64);
+    EXPECT_EQ(out[4].value.ui64, s1u64);
+    EXPECT_EQ(out[5].type, ZET_VALUE_TYPE_BOOL8);
+    EXPECT_EQ(out[5].value.b8, s1b8);
+}
+
+TEST(MetricGroupEdgeCasesTest,
+     calculateMaxMetricValuesMoreThan255ValuesTerminatesAndIgnoresInitialGarbage) {
+    zet_metric_group_properties_t groupProps = {};
+    groupProps.stype = ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES;
+    std::vector<std::shared_ptr<L0::Metric>> metrics = {
+        makeTestMetric("m0", ZET_VALUE_TYPE_UINT32),
+        makeTestMetric("m1", ZET_VALUE_TYPE_UINT32),
+        makeTestMetric("m2", ZET_VALUE_TYPE_UINT32)};
+    constexpr size_t numSamples = 100; // 300 metric values > 255
+    constexpr size_t sampleSize = 3 * sizeof(uint32_t);
+    L0::MetricGroup group(groupProps, sampleSize, metrics, 0, 1);
+
+    std::vector<uint8_t> raw(numSamples * sampleSize, 0);
+    for (size_t s = 0; s < numSamples; s++) {
+        uint32_t v0 = static_cast<uint32_t>(s + 1);
+        uint32_t v1 = static_cast<uint32_t>((s + 1) * 2);
+        uint32_t v2 = static_cast<uint32_t>(numSamples - s);
+        std::memcpy(raw.data() + s * sampleSize + 0, &v0, sizeof(v0));
+        std::memcpy(raw.data() + s * sampleSize + 4, &v1, sizeof(v1));
+        std::memcpy(raw.data() + s * sampleSize + 8, &v2, sizeof(v2));
+    }
+
+    uint32_t count = 3;
+    std::vector<zet_typed_value_t> out(count);
+    std::memset(out.data(), 0xFF, out.size() * sizeof(zet_typed_value_t));
+    ASSERT_EQ(group.calculateMetricValues(ZET_METRIC_GROUP_CALCULATION_TYPE_MAX_METRIC_VALUES,
+                                          raw.size(),
+                                          raw.data(),
+                                          &count,
+                                          out.data()),
+              ZE_RESULT_SUCCESS);
+    ASSERT_EQ(count, 3u);
+    EXPECT_EQ(out[0].value.ui32, 100u);
+    EXPECT_EQ(out[1].value.ui32, 200u);
+    EXPECT_EQ(out[2].value.ui32, 100u);
+}
+
+TEST(MetricGroupEdgeCasesTest, calculateMetricValuesLayoutExceedsAllocationSizeReturnsError) {
+    zet_metric_group_properties_t groupProps = {};
+    groupProps.stype = ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES;
+    std::vector<std::shared_ptr<L0::Metric>> metrics = {
+        makeTestMetric("u64", ZET_VALUE_TYPE_UINT64)};
+    L0::MetricGroup group(groupProps, sizeof(uint32_t), metrics, 0, 1);
+
+    uint8_t raw[8] = {};
+    uint32_t count = 1;
+    zet_typed_value_t out = {};
+    EXPECT_EQ(group.calculateMetricValues(ZET_METRIC_GROUP_CALCULATION_TYPE_METRIC_VALUES,
+                                          sizeof(raw),
+                                          raw,
+                                          &count,
+                                          &out),
+              ZE_RESULT_ERROR_INVALID_SIZE);
 }
 
 } // namespace ult
