@@ -166,6 +166,7 @@ ze_result_t CommandList::close() {
 
 ze_result_t CommandList::reset() {
     vpuJob = std::make_shared<VPU::VPUJob>(ctx);
+    inferences.clear();
     return ZE_RESULT_SUCCESS;
 }
 
@@ -581,12 +582,13 @@ ze_result_t CommandList::appendGraphExecute(ze_graph_handle_t hGraph,
         LOG_E("Graph-Execute Command failed to be initialized!");
         return ZE_RESULT_ERROR_UNINITIALIZED;
     }
-    inferences.push_back(cmd.get());
+    VPU::VPUCommand *cmdPtr = cmd.get();
 
     if (!vpuJob->appendCommand(std::move(cmd))) {
         LOG_E("Failed to push Graph-Execute command to list!");
         return ZE_RESULT_ERROR_UNKNOWN;
     }
+    inferences.push_back(cmdPtr);
 
     auto ret = appendCommandEpilogue(hSignalEvent);
     if (ret == ZE_RESULT_SUCCESS) {
