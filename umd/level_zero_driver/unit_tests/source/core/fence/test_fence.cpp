@@ -18,6 +18,7 @@
 #include "vpu_driver/unit_tests/test_macros/test.hpp"
 
 #include <string>
+#include <thread>
 #include <ze_api.h>
 
 namespace L0 {
@@ -130,6 +131,37 @@ TEST_F(FenceTest, commandQueueShouldNotChangeFenceStateIfFenceIsNotUsed) {
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQue->executeCommandLists(1, &hCmdList, nullptr));
     EXPECT_EQ(ZE_RESULT_SUCCESS, cmdQue->synchronize(0));
     EXPECT_EQ(ZE_RESULT_NOT_READY, fence->queryStatus());
+
+    ASSERT_TRUE(ctx->freeMemAlloc(mem));
+}
+
+TEST_F(FenceTest, concurrentSubmitSyncAndResetAreRaceFree) {
+    uint64_t *mem =
+        static_cast<uint64_t *>(ctx->createMemAlloc(memAllocSize,
+                                                    VPU::VPUBufferObject::Type::CachedFw,
+                                                    VPU::VPUBufferObject::Location::Shared));
+    ASSERT_NE(mem, nullptr);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->appendWriteGlobalTimestamp(mem, nullptr, 0, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    constexpr int kIterations = 500;
+    std::thread submitter([&]() {
+        for (int i = 0; i < kIterations; i++) {
+            ze_result_t res = cmdQue->executeCommandLists(1, &hCmdList, hFence);
+            EXPECT_TRUE(res == ZE_RESULT_SUCCESS || res == ZE_RESULT_NOT_READY);
+            EXPECT_EQ(ZE_RESULT_SUCCESS, fence->reset());
+        }
+    });
+    std::thread waiter([&]() {
+        for (int i = 0; i < kIterations; i++) {
+            ze_result_t res = fence->synchronize(0);
+            EXPECT_TRUE(res == ZE_RESULT_SUCCESS || res == ZE_RESULT_NOT_READY);
+            res = cmdQue->synchronize(0);
+            EXPECT_TRUE(res == ZE_RESULT_SUCCESS || res == ZE_RESULT_NOT_READY);
+        }
+    });
+    submitter.join();
+    waiter.join();
 
     ASSERT_TRUE(ctx->freeMemAlloc(mem));
 }
