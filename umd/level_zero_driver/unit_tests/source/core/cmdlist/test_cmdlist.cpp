@@ -15,19 +15,25 @@
 #include "level_zero_driver/source/device.hpp"
 #include "level_zero_driver/source/event.hpp"
 #include "level_zero_driver/source/eventpool.hpp"
+#include "level_zero_driver/source/ext/graph.hpp"
+#include "level_zero_driver/source/ext/interface_parser.hpp"
+#include "level_zero_driver/source/ext/profiling_data.hpp"
 #include "level_zero_driver/source/immediate_cmdlist.hpp"
 #include "level_zero_driver/unit_tests/fixtures/device_fixture.hpp"
 #include "level_zero_driver/unit_tests/mocks/mock_driver.hpp"
 #include "vpu_driver/source/command/command.hpp"
 #include "vpu_driver/source/command/job.hpp"
+#include "vpu_driver/source/command/nop_command.hpp"
 #include "vpu_driver/source/device/vpu_device_context.hpp"
 #include "vpu_driver/source/memory/vpu_buffer_object.hpp"
 #include "vpu_driver/unit_tests/test_macros/test.hpp"
 
+#include <functional>
 #include <limits>
 #include <memory>
 #include <vector>
 #include <ze_api.h>
+#include <ze_graph_ext.h>
 
 namespace L0 {
 namespace ult {
@@ -614,6 +620,132 @@ TEST_F(CommandListCommitSizeTest, l2lCopyAndL2SCopyCommandsWithEvents) {
     ASSERT_EQ(ZE_RESULT_SUCCESS, nnCmdlist->close());
     /* Only Compute should be used */
     EXPECT_EQ(2u, nnCmdlist->getJob()->getCommandBuffers().size());
+}
+
+namespace {
+class FakeGraphParser : public L0::IParser {
+  public:
+    explicit FakeGraphParser(std::function<std::shared_ptr<VPU::VPUCommand>()> factory)
+        : commandFactory(std::move(factory)) {}
+
+    ze_result_t parse(std::vector<GraphArgumentProperties> &,
+                      std::vector<ze_graph_argument_metadata_t> &,
+                      uint32_t &) override {
+        return ZE_RESULT_SUCCESS;
+    }
+    ze_result_t initialize() override { return ZE_RESULT_SUCCESS; }
+    std::shared_ptr<VPU::VPUCommand> allocateInitCommand(VPU::VPUDeviceContext *) override {
+        return nullptr;
+    }
+    std::shared_ptr<VPU::VPUCommand> allocateExecuteCommand(const std::vector<const void *> &,
+                                                            const std::vector<const void *> &,
+                                                            const ArgumentStridesMap &,
+                                                            const ArgumentStridesMap &,
+                                                            GraphProfilingQuery *,
+                                                            bool) override {
+        return commandFactory();
+    }
+
+  private:
+    std::function<std::shared_ptr<VPU::VPUCommand>()> commandFactory;
+};
+
+struct TestGraph : public L0::Graph {
+    TestGraph(L0::Context *pCtx, VPU::VPUDeviceContext *pDevCtx, std::shared_ptr<L0::IParser> p)
+        : L0::Graph(pCtx, pDevCtx) {
+        parser = std::move(p);
+    }
+};
+} // namespace
+
+TEST_F(CommandListTest, mutableCommandListResetClearsInferenceCommandIds) {
+    ze_mutable_command_list_exp_desc_t mutDesc = {
+        .stype = ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_DESC,
+        .pNext = nullptr,
+        .flags = 0};
+    ze_command_list_desc_t desc = {
+        .stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
+        .pNext = &mutDesc,
+        .commandQueueGroupOrdinal = 0,
+        .flags = 0};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, L0::CommandList::create(context, device, &desc, &hCommandList0));
+    auto *cmdList = L0::CommandList::fromHandle(hCommandList0);
+
+    auto parser = std::make_shared<FakeGraphParser>(
+        [&]() { return VPU::VPUNopCommand::create(device->getVPUDevice()->getHwInfo()); });
+    TestGraph fakeGraph(context, ctx, parser);
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS,
+              cmdList->appendGraphExecute(fakeGraph.toHandle(), nullptr, nullptr, 0, nullptr));
+
+    ze_mutable_command_id_exp_desc_t idDesc = {
+        .stype = ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC,
+        .pNext = nullptr,
+        .flags = ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENTS};
+    uint64_t cmdId = 0;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->getNextCommandId(&idDesc, &cmdId));
+    EXPECT_EQ(1u, cmdId);
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->reset());
+
+    cmdId = 99;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->getNextCommandId(&idDesc, &cmdId));
+    EXPECT_EQ(0u, cmdId);
+
+    uint32_t dummyArg = 0;
+    ze_mutable_graph_argument_exp_desc_t argDesc = {
+        .stype = ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC,
+        .pNext = nullptr,
+        .commandId = 0,
+        .argIndex = 0,
+        .pArgValue = &dummyArg};
+    ze_mutable_commands_exp_desc_t updateDesc = {
+        .stype = ZE_STRUCTURE_TYPE_MUTABLE_COMMANDS_EXP_DESC,
+        .pNext = &argDesc,
+        .flags = 0};
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList->updateMutableCommands(&updateDesc));
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList->destroy());
+}
+
+TEST_F(CommandListTest, appendGraphExecuteFailureDoesNotLeaveDanglingInference) {
+    ze_mutable_command_list_exp_desc_t mutDesc = {
+        .stype = ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_DESC,
+        .pNext = nullptr,
+        .flags = 0};
+    ze_command_list_desc_t desc = {
+        .stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
+        .pNext = &mutDesc,
+        .commandQueueGroupOrdinal = 0,
+        .flags = 0};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, L0::CommandList::create(context, device, &desc, &hCommandList0));
+    auto *cmdList = L0::CommandList::fromHandle(hCommandList0);
+
+    // Close vpuJob inside allocateExecuteCommand so appendCommandPrologue sees an open list
+    // and vpuJob->appendCommand() fails deterministically.
+    auto parser = std::make_shared<FakeGraphParser>([&]() {
+        EXPECT_TRUE(cmdList->getJob()->closeCommands());
+        return VPU::VPUNopCommand::create(device->getVPUDevice()->getHwInfo());
+    });
+    TestGraph fakeGraph(context, ctx, parser);
+
+    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN,
+              cmdList->appendGraphExecute(fakeGraph.toHandle(), nullptr, nullptr, 0, nullptr));
+
+    uint32_t dummyArg = 0;
+    ze_mutable_graph_argument_exp_desc_t argDesc = {
+        .stype = ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC,
+        .pNext = nullptr,
+        .commandId = 0,
+        .argIndex = 0,
+        .pArgValue = &dummyArg};
+    ze_mutable_commands_exp_desc_t updateDesc = {
+        .stype = ZE_STRUCTURE_TYPE_MUTABLE_COMMANDS_EXP_DESC,
+        .pNext = &argDesc,
+        .flags = 0};
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList->updateMutableCommands(&updateDesc));
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList->destroy());
 }
 
 } // namespace ult

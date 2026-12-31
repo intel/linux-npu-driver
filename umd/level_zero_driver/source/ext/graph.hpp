@@ -157,6 +157,10 @@ struct Graph : _ze_graph_handle_t, IContextObject {
     friend std::optional<void *>
     gatherArgumentProperties(void *pNext, size_t argIndex, const Graph &graph);
 
+  protected:
+    Graph(Context *pCtx, VPU::VPUDeviceContext *pDevCtx);
+
+  public:
     Context *pContext;
     VPU::VPUDeviceContext *ctx;
     ze_graph_desc_2_t desc;

@@ -87,6 +87,11 @@ Graph::Graph(Context *pCtx,
     initialize(*vpuDevice, log);
 }
 
+Graph::Graph(Context *pCtx, VPU::VPUDeviceContext *pDevCtx)
+    : pContext(pCtx)
+    , ctx(pDevCtx)
+    , desc{} {}
+
 ze_result_t Graph::create(const ze_context_handle_t hContext,
                           const ze_device_handle_t hDevice,
                           const ze_graph_desc_2_t *pDesc,
